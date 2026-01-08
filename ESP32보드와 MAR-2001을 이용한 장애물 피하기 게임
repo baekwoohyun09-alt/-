@@ -1,0 +1,154 @@
+import time
+import struct
+import random
+from machine import Pin, SPI, ADC
+
+# --- 1. ILI9225 디스플레이 드라이버 클래스 ---
+class ILI9225:
+    def __init__(self, spi, cs_pin, dc_pin, rst_pin, width=176, height=220):
+        self.spi = spi
+        self.cs = Pin(cs_pin, Pin.OUT, value=1)
+        self.dc = Pin(dc_pin, Pin.OUT, value=0)
+        self.rst = Pin(rst_pin, Pin.OUT, value=1)
+        self.width = width
+        self.height = height
+        self.reset()
+        self._init_display()
+
+    def _write_cmd(self, reg, data=None):
+        self.dc.value(0)
+        self.cs.value(0)
+        self.spi.write(bytearray([0x00, reg]))
+        self.cs.value(1)
+        if data is not None:
+            self._write_data(data)
+
+    def _write_data(self, data):
+        self.dc.value(1)
+        self.cs.value(0)
+        if isinstance(data, int):
+            self.spi.write(struct.pack('>H', data))
+        else:
+            self.spi.write(data)
+        self.cs.value(1)
+
+    def reset(self):
+        self.rst.value(1)
+        time.sleep_ms(5)
+        self.rst.value(0)
+        time.sleep_ms(20)
+        self.rst.value(1)
+        time.sleep_ms(150)
+
+    def _init_display(self):
+        # ILI9225 기본 설정 레지스터
+        init_cmds = [
+            (0x10, 0x0000), (0x11, 0x0000), (0x12, 0x0000), (0x13, 0x0000), (0x14, 0x0000),
+            (0x11, 0x0018), (0x12, 0x6121), (0x13, 0x006F), (0x14, 0x495F), (0x10, 0x0800),
+            (0x11, 0x103B), (0x01, 0x011C), (0x02, 0x0100), (0x03, 0x1030), (0x08, 0x0808),
+            (0x0B, 0x1100), (0x0F, 0x0D01), (0x15, 0x0020), (0x07, 0x1017)
+        ]
+        for reg, val in init_cmds:
+            self._write_cmd(reg, val)
+            if reg == 0x10: time.sleep_ms(10)
+
+    def set_window(self, x0, y0, x1, y1):
+        self._write_cmd(0x36, x1)
+        self._write_cmd(0x37, x0)
+        self._write_cmd(0x38, y1)
+        self._write_cmd(0x39, y0)
+        self._write_cmd(0x20, x0)
+        self._write_cmd(0x21, y0)
+        self._write_cmd(0x22)
+
+    def rect(self, x, y, w, h, color):
+        # 화면 경계 검사 및 사각형 그리기
+        x0 = max(0, min(x, self.width - 1))
+        y0 = max(0, min(y, self.height - 1))
+        x1 = max(0, min(x + w - 1, self.width - 1))
+        y1 = max(0, min(y + h - 1, self.height - 1))
+        
+        self.set_window(x0, y0, x1, y1)
+        pixel_count = (x1 - x0 + 1) * (y1 - y0 + 1)
+        # 한 줄 분량의 데이터를 미리 생성하여 전송 속도 향상
+        line_data = struct.pack('>H', color) * (x1 - x0 + 1)
+        for _ in range(y1 - y0 + 1):
+            self._write_data(line_data)
+
+    def fill(self, color):
+        self.rect(0, 0, self.width, self.height, color)
+
+# --- 2. 하드웨어 및 조이스틱 설정 ---
+vspi = SPI(2, baudrate=40000000, sck=Pin(18), mosi=Pin(23))
+lcd = ILI9225(vspi, cs_pin=5, dc_pin=2, rst_pin=4)
+
+joy_x = ADC(Pin(34))
+joy_y = ADC(Pin(35))
+joy_x.atten(ADC.ATTN_11DB) # 0~3.6V 전압 읽기
+joy_y.atten(ADC.ATTN_11DB)
+
+# --- 3. 게임 실행 함수 ---
+def run_game():
+    lcd.fill(0x0000) # 배경 검정색
+    
+    # 플레이어 설정
+    p_x, p_y = 80, 180
+    p_size = 12
+    p_speed = 6
+    
+    # 장애물 설정
+    o_x, o_y = random.randint(0, 160), 0
+    o_size = 10
+    o_speed = 5
+    score = 0
+
+    print("Game Started! Use Joystick to move.")
+
+    while True:
+        # 조이스틱 값 읽기 (0~4095)
+        vx = joy_x.read()
+        vy = joy_y.read()
+
+        # 1. 이전 위치 지우기 (검은색 사각형)
+        lcd.rect(p_x, p_y, p_size, p_size, 0x0000)
+        lcd.rect(o_x, o_y, o_size, o_size, 0x0000)
+
+        # 2. 상하좌우 이동 계산
+        if vx < 1500: p_x -= p_speed # 왼쪽
+        elif vx > 2500: p_x += p_speed # 오른쪽
+        
+        if vy < 1500: p_y -= p_speed # 위 (조이스틱 방향에 따라 반대일 수 있음)
+        elif vy > 2500: p_y += p_speed # 아래
+        
+        # 화면 밖으로 나가지 않게 제한
+        p_x = max(0, min(p_x, 176 - p_size))
+        p_y = max(0, min(p_y, 220 - p_size))
+
+        # 3. 장애물 이동
+        o_y += o_speed
+        if o_y > 220:
+            o_y = 0
+            o_x = random.randint(0, 160)
+            score += 1
+            if score % 5 == 0: o_speed += 1 # 5점마다 속도 증가
+
+        # 4. 충돌 판정
+        if (o_y + o_size > p_y and o_y < p_y + p_size and 
+            o_x < p_x + p_size and o_x + o_size > p_x):
+            lcd.fill(0xF800) # 빨간 화면 (게임 오버)
+            print("Crash! Final Score:", score)
+            time.sleep(1.5)
+            break
+
+        # 5. 새 위치 그리기
+        lcd.rect(p_x, p_y, p_size, p_size, 0x07E0) # 플레이어: 초록색
+        lcd.rect(o_x, o_y, o_size, o_size, 0xFFFF) # 장애물: 흰색
+
+        time.sleep_ms(15) # 프레임 속도 조절
+
+# 실행 루프
+try:
+    while True:
+        run_game()
+except Exception as e:
+    print("Error:", e)
